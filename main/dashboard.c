@@ -13,7 +13,10 @@
 
 static const char *TAG = "dashboard";
 
-#define DASH_REFRESH_MS 30
+#define DASH_REFRESH_MS 16      /* agujas, barras y animaciones: ~60 cuadros por segundo */
+#define SMOOTH_BASE_MS  30      /* el "smoothing" de cada elemento esta pensado para pasos de 30 ms */
+#define INTERP_MAX_MS   250     /* interpolacion: como mucho tarda esto en llegar al valor nuevo */
+#define INTERP_GAP_MS   1000    /* un cambio despues de mas tiempo que esto no cuenta para medir */
 #define EDIT_COLOR      0x00C8FF
 #define MENU_BG         0x161616
 #define NVS_NAMESPACE   "dash"
@@ -99,6 +102,24 @@ static int32_t s_border_state;                  /* color que muestra, -1 = apaga
 static lv_obj_t *s_banner;                      /* aviso de alarmas de valores que no se ven */
 static lv_obj_t *s_banner_label;
 static bool s_shift_bar_off;                    /* la barra de RPM titila: ahora apagada */
+
+/* Interpolacion: si las lecturas de un sensor llegan lento (por ejemplo una ECU por
+ * puerto serie a 10-20 por segundo), las agujas, barras y animaciones no saltan de una
+ * lectura a la otra sino que van hacia el valor nuevo de a poco, en cada refresco de la
+ * pantalla. Se mide cada cuanto cambia cada sensor y se tarda eso mismo en llegar, asi el
+ * movimiento es continuo. Con lecturas rapidas (CAN, entradas de la placa) casi no actua.
+ * Los numeros, las alarmas y el shift light usan siempre el valor real, sin interpolar. */
+typedef struct {
+    bool init;
+    float from, to;         /* tramo que se esta recorriendo */
+    float value;            /* valor interpolado de este refresco */
+    uint32_t since;         /* cuando llego la lectura nueva (to) */
+    uint32_t dur;           /* cuanto tarda en ir de from a to (0 = salta) */
+    float interval;         /* cada cuanto cambia el sensor, en ms (promedio) */
+} dash_interp_t;
+static dash_interp_t s_interp[SENSOR_COUNT];
+static uint32_t s_last_refresh;                 /* tick del refresco anterior */
+static float s_smooth_steps = 1;                /* pasos de SMOOTH_BASE_MS desde el refresco anterior */
 
 static float needle_angle(const dash_element_t *el, float v)
 {
@@ -839,6 +860,46 @@ static void shift_image_update(dash_item_t *it)
     }
 }
 
+static void interp_update(uint32_t now)
+{
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+        dash_interp_t *p = &s_interp[i];
+        float v = sensors_get((sensor_id_t)i);
+        if (!p->init || isnan(v) || isnan(p->value)) {
+            *p = (dash_interp_t){ .init = true, .from = v, .to = v, .value = v, .since = now };
+            continue;
+        }
+        if (v != p->to) {
+            uint32_t gap = now - p->since;
+            if (gap < INTERP_GAP_MS) {
+                p->interval = p->interval > 0 ? p->interval + (gap - p->interval) * 0.3f : gap;
+            }
+            /* arranca desde donde esta ahora, asi no hay saltos aunque llegue antes de tiempo */
+            p->from = p->value;
+            p->to = v;
+            p->since = now;
+            uint32_t dur = (uint32_t)lroundf(p->interval);
+            /* lecturas mas rapidas que la pantalla (o casi): no hace falta interpolar */
+            p->dur = dur <= DASH_REFRESH_MS * 3 / 2 ? 0 : (dur > INTERP_MAX_MS ? INTERP_MAX_MS : dur);
+        }
+        uint32_t t = now - p->since;
+        p->value = (p->dur == 0 || t >= p->dur) ? p->to : p->from + (p->to - p->from) * ((float)t / p->dur);
+    }
+}
+
+/* Valor para agujas, barras y animaciones: interpolado entre lecturas y, encima, el
+ * suavizado propio del elemento (smoothing, pensado para pasos de 30 ms) */
+static float smooth_shown(dash_item_t *it, float k)
+{
+    float v = s_interp[it->el.sensor].value;
+    if (k <= 0 || k >= 1) {
+        it->shown = v;
+    } else {
+        it->shown += (v - it->shown) * (1.0f - powf(1.0f - k, s_smooth_steps));
+    }
+    return it->shown;
+}
+
 static void update_item(dash_item_t *it)
 {
     const dash_element_t *el = &it->el;
@@ -852,8 +913,7 @@ static void update_item(dash_item_t *it)
         break;
 
     case DASH_EL_NEEDLE: {
-        float k = el->smoothing > 0 ? el->smoothing : 0.35f;
-        it->shown += (v - it->shown) * k;
+        smooth_shown(it, el->smoothing > 0 ? el->smoothing : 0.35f);
         int32_t rot = (int32_t)lroundf(needle_angle(el, it->shown) * 10.0f);   /* 0.1 grados */
         if (rot != it->last_rotation) {
             lv_image_set_rotation(it->obj, rot);
@@ -901,8 +961,7 @@ static void update_item(dash_item_t *it)
     }
 
     case DASH_EL_BAR: {
-        float k = el->smoothing > 0 ? el->smoothing : 0.35f;
-        it->shown += (v - it->shown) * k;
+        smooth_shown(it, el->smoothing > 0 ? el->smoothing : 0.35f);
         int32_t w = lv_obj_get_width(it->obj);
         int32_t h = lv_obj_get_height(it->obj);
         int32_t len = el->vertical ? h : w;
@@ -939,10 +998,7 @@ static void update_item(dash_item_t *it)
             shift_image_update(it);
             break;
         }
-        if (el->smoothing > 0) {
-            it->shown += (v - it->shown) * el->smoothing;
-            v = it->shown;
-        }
+        v = smooth_shown(it, el->smoothing);
         int32_t idx = frame_index(el, v);
         if (it->frame_cache && it->frame_step > 1) {
             idx -= idx % it->frame_step;
@@ -969,6 +1025,12 @@ static void update_item(dash_item_t *it)
 
 static void refresh_timer_cb(lv_timer_t *t)
 {
+    uint32_t now = lv_tick_get();
+    uint32_t dt = now - s_last_refresh;
+    s_last_refresh = now;
+    /* despues de una pausa (menu abierto) no se "pone al dia" de golpe */
+    s_smooth_steps = dt > 200 ? 1.0f : (float)dt / SMOOTH_BASE_MS;
+    interp_update(now);
     alarms_update();
     overlay_update();
     for (size_t i = 0; i < s_item_count; i++) {
