@@ -1,6 +1,8 @@
 #include "ecu.h"
 
+#include <stddef.h>
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -9,6 +11,8 @@
 #include "nvs.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
+#include "driver/uart.h"
+#include "driver/gpio.h"
 
 static const char *TAG = "ecu";
 
@@ -62,7 +66,8 @@ static float s_baro = 101.3f;
 
 void ecu_get_config(ecu_config_t *out)
 {
-    ecu_config_t c = { .mode = ECU_MODE_OFF, .tx_gpio = -1, .rx_gpio = -1, .ms_base = 0 };
+    ecu_config_t c = { .mode = ECU_MODE_OFF, .tx_gpio = -1, .rx_gpio = -1, .ms_base = 0,
+                       .ser_tx = -1, .ser_rx = -1, .ms1_cyl = 4 };
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         ecu_config_t saved;
@@ -70,14 +75,30 @@ void ecu_get_config(ecu_config_t *out)
         if (nvs_get_blob(h, NVS_KEY, &saved, &size) == ESP_OK) {
             if (size == sizeof(saved)) {
                 c = saved;
-            } else if (size == 3) {      /* version anterior: solo modo y pines */
-                memcpy(&c, &saved, 3);
+            } else if (size == 3 || size == offsetof(ecu_config_t, ser_tx)) {
+                memcpy(&c, &saved, size);   /* versiones anteriores: sin lo del puerto serie */
             }
         }
         nvs_close(h);
     }
-    if (c.mode > ECU_MODE_MEGASQUIRT) {
+    if (c.mode > ECU_MODE_MS_SERIAL) {
         c.mode = ECU_MODE_OFF;
+    }
+    if (c.ser_tx < 0 && c.ser_rx < 0) {
+        c.ser_tx = ECU_UART_TX_DEFAULT;
+        c.ser_rx = ECU_UART_RX_DEFAULT;
+    }
+    if (c.ser_proto > MS_SER_MS2) {
+        c.ser_proto = MS_SER_AUTO;
+    }
+    if (c.ms1_map > MS1_MAP_6400) {
+        c.ms1_map = MS1_MAP_4250;
+    }
+    if (c.ms1_afr > MS1_AFR_AEM) {
+        c.ms1_afr = MS1_AFR_NONE;
+    }
+    if (c.ms1_cyl < 1 || c.ms1_cyl > 12) {
+        c.ms1_cyl = 4;
     }
     /* Sin elegir: el transceptor CAN de la pantalla */
     if (c.tx_gpio < 0 && c.rx_gpio < 0) {
@@ -372,7 +393,7 @@ bool ecu_supports(sensor_id_t id)
     if (s_status.state != ECU_STATE_CONNECTED) {
         return false;
     }
-    if (s_cfg.mode == ECU_MODE_MEGASQUIRT) {
+    if (s_cfg.mode == ECU_MODE_MEGASQUIRT || s_cfg.mode == ECU_MODE_MS_SERIAL) {
         return id < SENSOR_COUNT && s_have[id];
     }
     if (id == SENSOR_RPM) {
@@ -668,9 +689,317 @@ static void megasquirt_loop(void)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* MegaSquirt por puerto serie (el de TunerStudio), con un MAX3232            */
+/* ------------------------------------------------------------------------- */
+
+#define MS_UART           UART_NUM_2
+#define MS_SER_BUF        512
+#define MS_SER_LOST       10        /* pedidos seguidos sin respuesta = se perdio */
+#define MS_SER_PERIOD_MS  40        /* un pedido cada 40 ms como mucho (25 por segundo) */
+
+uint32_t ecu_crc32(const uint8_t *d, int len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (int i = 0; i < len; i++) {
+        crc ^= d[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+/* Resistencia del sensor de temperatura de la MS1: 2490 ohm de polarizacion a 5 V */
+static float ms1_temp_c(uint8_t adc)
+{
+    if (adc == 0 || adc >= 255) {
+        return NAN;
+    }
+    float r = 2490.0f * adc / (255.0f - adc);
+    /* Steinhart-Hart del sensor GM (el de fabrica de la MS): -40 C 100700, 30 C 2238,
+     * 99 C 177 ohm */
+    const float a = 1.50289e-3f, b = 2.25472e-4f, c = 1.23485e-7f;
+    float l = logf(r);
+    return 1.0f / (a + b * l + c * l * l * l) - 273.15f;
+}
+
+static float ms1_kpa(uint8_t adc, uint8_t sensor)
+{
+    switch (sensor) {
+    case MS1_MAP_4115: return adc * 0.43573f + 10.556f;       /* (V/5 + 0.095) / 0.009 */
+    case MS1_MAP_6300: return (adc + 1.53f) * 1.213675f;
+    case MS1_MAP_6400: return (adc + 2.147f) * 1.6197783f;
+    default:           return adc * 0.98039f + 10.0f;         /* MPX4250: (V/5 + 0.04) / 0.004 */
+    }
+}
+
+/* MS1 B&G (22 bytes) y MS1/Extra (39 bytes):
+ *  0 secl, 3 baroADC, 4 mapADC, 5 matADC, 6 cltADC, 7 tpsADC, 8 batADC, 9 egoADC,
+ *  13 rpm100; MS1/Extra: 22-23 iTime (us entre chispas), 37 iTimeX (byte alto). */
+void ecu_decode_ms1(const uint8_t *d, int len, const ecu_config_t *cfg, void (*out)(sensor_id_t id, float value))
+{
+    if (len < 22) {
+        return;
+    }
+    float rpm = d[13] * 100.0f;
+    if (len >= 39 && d[13] > 0) {
+        uint32_t itime = ((uint32_t)d[37] << 16) | (d[22] << 8) | d[23];
+        int cyl = cfg->ms1_cyl ? cfg->ms1_cyl : 4;
+        if (itime > 0) {
+            float fine = 120000000.0f / ((float)itime * cyl);
+            if (fine > 20 && fabsf(fine - rpm) < 300) {   /* la fina si coincide con la gruesa */
+                rpm = fine;
+            }
+        }
+    }
+    out(SENSOR_RPM, rpm);
+    float baro = ms1_kpa(d[3], cfg->ms1_map);
+    if (baro < 70 || baro > 110) {
+        baro = 101.3f;
+    }
+    out(SENSOR_BOOST, (ms1_kpa(d[4], cfg->ms1_map) - baro) * 0.145038f);
+    float t = ms1_temp_c(d[6]);
+    if (!isnan(t)) {
+        out(SENSOR_WATER_TEMP, t);
+    }
+    t = ms1_temp_c(d[5]);
+    if (!isnan(t)) {
+        out(SENSOR_IAT, t);
+    }
+    out(SENSOR_BATTERY, d[8] / 255.0f * 30.0f);
+    /* El TPS no: la MS1 manda el ADC crudo y la calibracion queda en TunerStudio */
+    if (cfg->ms1_afr == MS1_AFR_10_20) {
+        out(SENSOR_AFR, 10.0f + d[9] * 0.039216f);
+    } else if (cfg->ms1_afr == MS1_AFR_AEM) {
+        out(SENSOR_AFR, d[9] <= 25 ? 8.43f : 7.3125f + d[9] * 0.0465686f);
+    }
+}
+
+/* MS2 / MS3: outpc empieza igual que los grupos 0-3 del broadcast CAN
+ * (seconds, pw1, pw2, rpm / adv... / baro, map, mat, clt / tps, batt, afr1) */
+void ecu_decode_ms2_serial(const uint8_t *d, int len, void (*out)(sensor_id_t id, float value))
+{
+    for (int g = 0; g < 4 && (g + 1) * 8 <= len; g++) {
+        if (g != 1) {
+            ecu_decode_megasquirt(g, d + g * 8, out);
+        }
+    }
+}
+
+static bool uart_open(int baud)
+{
+    if (uart_is_driver_installed(MS_UART)) {
+        uart_driver_delete(MS_UART);
+    }
+    const uart_config_t cfg = {
+        .baud_rate = baud,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    if (uart_driver_install(MS_UART, 1024, 0, 0, NULL, 0) != ESP_OK) {
+        return false;
+    }
+    if (uart_param_config(MS_UART, &cfg) != ESP_OK ||
+        uart_set_pin(MS_UART, s_cfg.ser_tx, s_cfg.ser_rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+        uart_driver_delete(MS_UART);
+        return false;
+    }
+    /* Sin el cable puesto la entrada queda al aire: pull-up para que no lea basura */
+    gpio_set_pull_mode(s_cfg.ser_rx, GPIO_PULLUP_ONLY);
+    s_status.bitrate = baud;
+    return true;
+}
+
+/* Manda un comando y junta la respuesta hasta que la MS se calla.
+ * want > 0: se sabe el largo exacto. Devuelve los bytes recibidos. */
+static int ser_xfer(const uint8_t *cmd, int cmd_len, uint8_t *buf, int want)
+{
+    int baud = s_status.bitrate;
+    int gap_ms = baud >= 57600 ? 8 : 25;
+    uart_flush_input(MS_UART);
+    uart_write_bytes(MS_UART, cmd, cmd_len);
+    int max = want > 0 ? want : MS_SER_BUF;
+    int n = uart_read_bytes(MS_UART, buf, 1, pdMS_TO_TICKS(baud >= 57600 ? 60 : 120));
+    if (n <= 0) {
+        return 0;
+    }
+    while (n < max) {
+        int r = uart_read_bytes(MS_UART, buf + n, max - n, pdMS_TO_TICKS(gap_ms));
+        if (r <= 0) {
+            break;
+        }
+        n += r;
+    }
+    return n;
+}
+
+/* Protocolo nuevo (MS2/Extra 3.x, MS3): [largo 2][datos][CRC32 4], respuesta igual con
+ * un byte de estado adelante. Devuelve los datos sin el estado, o -1. */
+static int ser_framed(const uint8_t *payload, int plen, uint8_t *buf, uint8_t *data_out)
+{
+    uint8_t pkt[16];
+    pkt[0] = plen >> 8;
+    pkt[1] = plen & 0xFF;
+    memcpy(pkt + 2, payload, plen);
+    uint32_t crc = ecu_crc32(payload, plen);
+    pkt[2 + plen] = crc >> 24;
+    pkt[3 + plen] = crc >> 16;
+    pkt[4 + plen] = crc >> 8;
+    pkt[5 + plen] = crc;
+    int n = ser_xfer(pkt, plen + 6, buf, 0);
+    if (n < 7) {
+        return -1;
+    }
+    int size = (buf[0] << 8) | buf[1];
+    if (size < 1 || size + 6 > n) {
+        return -1;
+    }
+    uint32_t got = ((uint32_t)buf[2 + size] << 24) | (buf[3 + size] << 16) | (buf[4 + size] << 8) | buf[5 + size];
+    if (got != ecu_crc32(buf + 2, size)) {
+        return -1;
+    }
+    if (buf[2] != 0x00 && buf[2] != 0x01) {   /* 0 = ok, 1 = datos en tiempo real ok */
+        return -1;
+    }
+    memmove(data_out, buf + 3, size - 1);
+    return size - 1;
+}
+
+/* Un pedido de datos con la forma que ya se sabe que contesta. Devuelve el largo o -1 */
+static int ser_poll(uint8_t kind, uint8_t *buf)
+{
+    static uint8_t raw[MS_SER_BUF];
+    int n;
+    switch (kind) {
+    case MS_FOUND_MS1:
+        n = ser_xfer((const uint8_t *)"A", 1, buf, 22);
+        return n == 22 ? n : -1;
+    case MS_FOUND_MS1_EXTRA:
+        n = ser_xfer((const uint8_t *)"R", 1, buf, 39);
+        return n == 39 ? n : -1;
+    case MS_FOUND_MS2:
+        n = ser_xfer((const uint8_t *)"A", 1, buf, 0);
+        if (n < 32) {
+            /* MS2 B&G viejas: "a", CAN id 0, tabla 6 */
+            n = ser_xfer((const uint8_t *)"a\x00\x06", 3, buf, 0);
+        }
+        return n >= 32 ? n : -1;
+    case MS_FOUND_MS2_FRAMED: {
+        /* "A" (todo outpc) o, si no, "r": CAN id 0, tabla 7 (outpc), desde 0, 32 bytes */
+        static const uint8_t read_r[] = { 'r', 0x00, 0x07, 0x00, 0x00, 0x00, 0x20 };
+        static bool use_r;
+        n = use_r ? -1 : ser_framed((const uint8_t *)"A", 1, raw, buf);
+        if (n < 32) {
+            n = ser_framed(read_r, sizeof(read_r), raw, buf);
+            use_r = n >= 32;
+        }
+        return n >= 32 ? n : -1;
+    }
+    default:
+        return -1;
+    }
+}
+
+static bool ms2_plausible(const uint8_t *d)
+{
+    int rpm = (d[6] << 8) | d[7];
+    int baro = (int16_t)((d[16] << 8) | d[17]);
+    return rpm < 20000 && baro > 500 && baro < 1200;
+}
+
+/* Prueba velocidades y comandos hasta que la MS contesta */
+static uint8_t ser_detect(uint8_t *buf)
+{
+    if (s_cfg.ser_proto != MS_SER_MS1 && uart_open(115200)) {
+        static const uint8_t tries[] = { MS_FOUND_MS2, MS_FOUND_MS2_FRAMED };
+        for (int i = 0; i < 2; i++) {
+            int n = ser_poll(tries[i], buf);
+            if (n >= 32 && ms2_plausible(buf)) {
+                return tries[i];
+            }
+            vTaskDelay(pdMS_TO_TICKS(150));   /* que la MS descarte lo que haya quedado a medias */
+        }
+    }
+    if (s_cfg.ser_proto != MS_SER_MS2 && uart_open(9600)) {
+        if (ser_poll(MS_FOUND_MS1_EXTRA, buf) == 39) {
+            return MS_FOUND_MS1_EXTRA;
+        }
+        vTaskDelay(pdMS_TO_TICKS(300));
+        if (ser_poll(MS_FOUND_MS1, buf) == 22) {
+            return MS_FOUND_MS1;
+        }
+    }
+    return MS_FOUND_NONE;
+}
+
+static void ms_serial_loop(void)
+{
+    static uint8_t buf[MS_SER_BUF];
+    s_status.ext_id = false;
+    s_status.ms_serial = MS_FOUND_NONE;
+    uint8_t kind = ser_detect(buf);
+    if (kind == MS_FOUND_NONE) {
+        return;
+    }
+    static const char *names[] = { "", "MS1 B&G", "MS1/Extra", "MS2 / MS3", "MS2/Extra / MS3 (protocolo nuevo)" };
+    ESP_LOGI(TAG, "MegaSquirt por serie: %s a %lu baudios", names[kind], (unsigned long)s_status.bitrate);
+    s_status.ms_serial = kind;
+    s_status.state = ECU_STATE_CONNECTED;
+    int misses = 0, answers = 0;
+    int64_t window = esp_timer_get_time();
+    while (misses < MS_SER_LOST) {
+        int64_t t0 = esp_timer_get_time();
+        int n = ser_poll(kind, buf);
+        if (n > 0) {
+            if (kind == MS_FOUND_MS1 || kind == MS_FOUND_MS1_EXTRA) {
+                ecu_decode_ms1(buf, n, &s_cfg, store_value);
+            } else {
+                ecu_decode_ms2_serial(buf, n, store_value);
+            }
+            misses = 0;
+            answers++;
+        } else {
+            misses++;
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+        int64_t now = esp_timer_get_time();
+        if (now - window >= 1000000) {
+            s_status.responses_per_s = answers;
+            answers = 0;
+            window = now;
+        }
+        int spent_ms = (int)((now - t0) / 1000);
+        if (spent_ms < MS_SER_PERIOD_MS) {
+            vTaskDelay(pdMS_TO_TICKS(MS_SER_PERIOD_MS - spent_ms));
+        }
+    }
+    ESP_LOGW(TAG, "La MegaSquirt dejo de contestar por serie");
+    s_status.ms_serial = MS_FOUND_NONE;
+}
+
+bool ecu_uart_pins_ok(int tx, int rx)
+{
+    if (tx == ECU_UART_TX_DEFAULT && rx == ECU_UART_RX_DEFAULT) {
+        return true;           /* la ficha UART de la pantalla */
+    }
+    return tx >= 0 && rx >= 0 && tx != rx && sensors_gpio_ok(tx, false) && sensors_gpio_ok(rx, false);
+}
+
 static void ecu_task(void *arg)
 {
     (void)arg;
+    if (s_cfg.mode == ECU_MODE_MS_SERIAL) {
+        while (1) {
+            s_status.state = ECU_STATE_SEARCHING;
+            s_status.responses_per_s = 0;
+            ms_serial_loop();           /* vuelve si no contesta o se perdio */
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
     if (s_cfg.mode == ECU_MODE_MEGASQUIRT) {
         while (1) {
             s_status.state = ECU_STATE_SEARCHING;
@@ -710,6 +1039,17 @@ void ecu_start(void)
 {
     ecu_get_config(&s_cfg);
     s_status.state = ECU_STATE_OFF;
+    if (s_cfg.mode == ECU_MODE_MS_SERIAL) {
+        if (!ecu_uart_pins_ok(s_cfg.ser_tx, s_cfg.ser_rx)) {
+            ESP_LOGE(TAG, "Faltan los pines TX/RX del puerto serie (o no sirven)");
+            return;
+        }
+        s_status.state = ECU_STATE_SEARCHING;
+        xTaskCreate(ecu_task, "ecu", 4096, NULL, 5, NULL);
+        ESP_LOGI(TAG, "MegaSquirt por puerto serie en TX GPIO%d / RX GPIO%d (desde aca la consola "
+                 "UART deja de salir por esos pines)", s_cfg.ser_tx, s_cfg.ser_rx);
+        return;
+    }
     if (s_cfg.mode != ECU_MODE_OBD_CAN && s_cfg.mode != ECU_MODE_MEGASQUIRT) {
         return;
     }
@@ -733,6 +1073,7 @@ void ecu_get_status(ecu_status_t *out)
     out->pid_count = s_status.pid_count;
     out->ms_base = s_status.ms_base;
     out->ms_format = s_status.ms_format;
+    out->ms_serial = s_status.ms_serial;
 }
 
 bool ecu_get_value(sensor_id_t id, float *out)

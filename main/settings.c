@@ -3,7 +3,7 @@
  *   CONFIGURACION
  *     Dashboard y valores    -> el menu de siempre (temas, mover valores, nombres)
  *     Sensores (con clave)   -> de donde lee cada valor, tipo de sensor, calibracion
- *     ECU (con clave)        -> leer la ECU original por OBD-II (CAN)
+ *     ECU (con clave)        -> leer la ECU: OBD-II o MegaSquirt (CAN o puerto serie)
  *     Clave de instalador    -> cambiarla o desactivarla (de fabrica 0000)
  *     Modo USB               -> la SD como pendrive
  *     Restablecer de fabrica -> borra todo lo guardado y reinicia
@@ -337,7 +337,7 @@ static void page_main(void)
     menu_item(p, pin_on && !s_unlocked ? "Sensores  (con clave)" : "Sensores",
               "De donde lee cada valor, tipo de sensor y calibracion", 0x2A2A2A, sensors_cb, NULL);
     menu_item(p, pin_on && !s_unlocked ? "ECU  (con clave)" : "ECU",
-              "Leer la computadora del auto por CAN: OBD-II o MegaSquirt", 0x2A2A2A, ecu_cb, NULL);
+              "Leer la computadora del auto: OBD-II o MegaSquirt (CAN o puerto serie)", 0x2A2A2A, ecu_cb, NULL);
     menu_item(p, "Clave de instalador", pin_on ? "Activada" : "Desactivada", 0x2A2A2A, pin_settings_cb, NULL);
     menu_item(p, "Modo USB", "La SD aparece como pendrive en la compu (reinicia)", 0x2A2A2A, usb_cb, NULL);
     lv_obj_t *f = menu_item(p, "Restablecer de fabrica",
@@ -898,7 +898,7 @@ static void add_source(lv_obj_t *p, int id, sensor_setup_t *s)
             sel = i;
         }
     }
-    add_dropdown(p, "Se lee de", "Apagado\nUn sensor en la placa\nLa ECU (CAN / OBD-II)\nSimulado (demo)",
+    add_dropdown(p, "Se lee de", "Apagado\nUn sensor en la placa\nLa ECU (CAN / OBD-II / serie)\nSimulado (demo)",
                  sel, src_cb);
 }
 
@@ -1142,7 +1142,9 @@ static void ecu_live_cb(lv_timer_t *t)
         lv_label_set_text(s_ecu_status, "Apagada (se activa al guardar y reiniciar)");
         break;
     case ECU_STATE_SEARCHING:
-        lv_label_set_text(s_ecu_status, s_ecu_edit.mode == ECU_MODE_MEGASQUIRT
+        lv_label_set_text(s_ecu_status, s_ecu_edit.mode == ECU_MODE_MS_SERIAL
+                          ? "Buscando la MegaSquirt por serie...  (contacto puesto? TunerStudio cerrado? TX / RX cruzados?)"
+                          : s_ecu_edit.mode == ECU_MODE_MEGASQUIRT
                           ? "Esperando datos de la MegaSquirt...  (broadcast activado? CAN-H / CAN-L?)"
                           : "Buscando la ECU...  (contacto puesto? cables CAN-H / CAN-L?)");
         break;
@@ -1150,7 +1152,12 @@ static void ecu_live_cb(lv_timer_t *t)
         lv_label_set_text(s_ecu_status, "No se pudo iniciar el CAN: revisa los pines TX / RX");
         break;
     case ECU_STATE_CONNECTED:
-        if (st.ms_base) {
+        if (st.ms_serial) {
+            static const char *names[] = { "", "MS1", "MS1/Extra", "MS2 / MS3", "MS2/Extra / MS3" };
+            lv_label_set_text_fmt(s_ecu_status, "MegaSquirt por serie (%s, %lu baudios): %d lecturas/s",
+                                  names[st.ms_serial < 5 ? st.ms_serial : 0], (unsigned long)st.bitrate,
+                                  st.responses_per_s);
+        } else if (st.ms_base) {
             lv_label_set_text_fmt(s_ecu_status, "MegaSquirt conectada (%s, ID base %u): %d mensajes/s",
                                   st.ms_format == MS_FORMAT_DASH ? "dash simplificado" : "broadcast avanzado",
                                   st.ms_base, st.responses_per_s);
@@ -1188,13 +1195,14 @@ static void ecu_mode_cb(lv_event_t *e)
 static void ecu_pin_cb(lv_event_t *e)
 {
     lv_obj_t *dd = lv_event_get_target(e);
-    bool is_tx = (intptr_t)lv_event_get_user_data(e) == 0;
+    intptr_t which = (intptr_t)lv_event_get_user_data(e);
     uint32_t sel = lv_dropdown_get_selected(dd);
     int8_t g = sel == 0 ? -1 : (int8_t)s_can_pins[sel - 1];
-    if (is_tx) {
-        s_ecu_edit.tx_gpio = g;
-    } else {
-        s_ecu_edit.rx_gpio = g;
+    switch (which) {
+    case 0: s_ecu_edit.tx_gpio = g; break;
+    case 1: s_ecu_edit.rx_gpio = g; break;
+    case 2: s_ecu_edit.ser_tx = g; break;
+    default: s_ecu_edit.ser_rx = g; break;
     }
     s_ecu_dirty = true;
 }
@@ -1202,7 +1210,11 @@ static void ecu_pin_cb(lv_event_t *e)
 static void ecu_wiring_cb(lv_event_t *e)
 {
     lv_obj_t *dd = lv_event_get_target(e);
-    if (lv_dropdown_get_selected(dd) == 0) {
+    bool onboard = lv_dropdown_get_selected(dd) == 0;
+    if (s_ecu_edit.mode == ECU_MODE_MS_SERIAL) {
+        s_ecu_edit.ser_tx = onboard ? ECU_UART_TX_DEFAULT : -1;
+        s_ecu_edit.ser_rx = onboard ? ECU_UART_RX_DEFAULT : -1;
+    } else if (onboard) {
         s_ecu_edit.tx_gpio = ECU_CAN_TX_DEFAULT;
         s_ecu_edit.rx_gpio = ECU_CAN_RX_DEFAULT;
     } else {
@@ -1210,6 +1222,34 @@ static void ecu_wiring_cb(lv_event_t *e)
     }
     s_ecu_dirty = true;
     lv_async_call(ecu_rebuild_async, NULL);
+}
+
+/* Puerto serie: que MegaSquirt, sensor de MAP, sonda y cilindros (MS1) */
+static void ecu_ser_cb(lv_event_t *e)
+{
+    lv_obj_t *dd = lv_event_get_target(e);
+    uint8_t v = (uint8_t)lv_dropdown_get_selected(dd);
+    switch ((intptr_t)lv_event_get_user_data(e)) {
+    case 0:
+        s_ecu_edit.ser_proto = v;
+        lv_async_call(ecu_rebuild_async, NULL);   /* las opciones de la MS1 aparecen o no */
+        break;
+    case 1: s_ecu_edit.ms1_map = v; break;
+    case 2: s_ecu_edit.ms1_afr = v; break;
+    default: {
+        static const uint8_t cyl[] = { 1, 2, 3, 4, 5, 6, 8, 10, 12 };
+        s_ecu_edit.ms1_cyl = cyl[v < sizeof(cyl) ? v : 3];
+        break;
+    }
+    }
+    s_ecu_dirty = true;
+}
+
+static void ecu_ser_dropdown(lv_obj_t *p, const char *name, const char *opts, uint32_t sel, intptr_t which)
+{
+    lv_obj_t *dd = add_dropdown(p, name, opts, sel, ecu_ser_cb);
+    lv_obj_remove_event_cb(dd, ecu_ser_cb);
+    lv_obj_add_event_cb(dd, ecu_ser_cb, LV_EVENT_VALUE_CHANGED, (void *)which);
 }
 
 /* Todo lo que la ECU informa y esta apagado o simulado pasa a leerse de la ECU */
@@ -1233,7 +1273,9 @@ static void ecu_auto_cb(lv_event_t *e)
 static void ecu_save_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_ecu_edit.mode != ECU_MODE_OFF && !ecu_pins_ok(s_ecu_edit.tx_gpio, s_ecu_edit.rx_gpio)) {
+    if (s_ecu_edit.mode == ECU_MODE_MS_SERIAL
+        ? !ecu_uart_pins_ok(s_ecu_edit.ser_tx, s_ecu_edit.ser_rx)
+        : s_ecu_edit.mode != ECU_MODE_OFF && !ecu_pins_ok(s_ecu_edit.tx_gpio, s_ecu_edit.rx_gpio)) {
         lv_label_set_text(s_ecu_status, "Elegi dos pines distintos para TX y RX");
         return;
     }
@@ -1284,18 +1326,57 @@ static void page_ecu(void)
 
     s_ecu_status = label(p, "", &lv_font_montserrat_20, ACCENT);
 
-    add_dropdown(p, "Leer la ECU", "Apagado\nOBD-II (autos de fabrica)\nMegaSquirt (MS2 / MS3 / MicroSquirt)",
+    add_dropdown(p, "Leer la ECU", "Apagado\nOBD-II (autos de fabrica)\nMegaSquirt por CAN (MS2 / MS3 / MicroSquirt)\n"
+                 "MegaSquirt por puerto serie (MS1, MS2 sin CAN)",
                  s_ecu_edit.mode, ecu_mode_cb);
 
-    bool onboard = s_ecu_edit.tx_gpio == ECU_CAN_TX_DEFAULT && s_ecu_edit.rx_gpio == ECU_CAN_RX_DEFAULT;
-    add_dropdown(p, "Conexion", "Ficha CAN de la pantalla\nTransceptor externo (otros pines)", onboard ? 0 : 1,
-                 ecu_wiring_cb);
-    if (!onboard) {
-        ecu_pin_dropdown(p, "Pin TX (al transceptor)", s_ecu_edit.tx_gpio, 0);
-        ecu_pin_dropdown(p, "Pin RX (del transceptor)", s_ecu_edit.rx_gpio, 1);
+    bool serial = s_ecu_edit.mode == ECU_MODE_MS_SERIAL;
+    if (serial) {
+        bool onboard = s_ecu_edit.ser_tx == ECU_UART_TX_DEFAULT && s_ecu_edit.ser_rx == ECU_UART_RX_DEFAULT;
+        add_dropdown(p, "Conexion", "Ficha UART de la pantalla (TXD / RXD)\nOtros pines", onboard ? 0 : 1,
+                     ecu_wiring_cb);
+        if (!onboard) {
+            ecu_pin_dropdown(p, "Pin TX (a T1IN del MAX3232)", s_ecu_edit.ser_tx, 2);
+            ecu_pin_dropdown(p, "Pin RX (de R1OUT del MAX3232)", s_ecu_edit.ser_rx, 3);
+        }
+        ecu_ser_dropdown(p, "Que MegaSquirt", "Detectarla sola\nMS1 (B&G o MS1/Extra)\nMS2 / MS3",
+                         s_ecu_edit.ser_proto, 0);
+        if (s_ecu_edit.ser_proto != MS_SER_MS2) {
+            ecu_ser_dropdown(p, "MS1: sensor de MAP",
+                             "MPX4250 (2,5 bar, de fabrica)\nMPX4115 (1 bar)\nMPXH6300A (3 bar)\nMPXH6400A (4 bar)",
+                             s_ecu_edit.ms1_map, 1);
+            ecu_ser_dropdown(p, "MS1: sonda", "Banda angosta (no mostrar AFR)\nBanda ancha 0-5 V = 10-20 AFR\n"
+                             "AEM UEGO", s_ecu_edit.ms1_afr, 2);
+            static const uint8_t cyl[] = { 1, 2, 3, 4, 5, 6, 8, 10, 12 };
+            uint32_t csel = 3;
+            for (uint32_t i = 0; i < sizeof(cyl); i++) {
+                if (cyl[i] == s_ecu_edit.ms1_cyl) {
+                    csel = i;
+                }
+            }
+            ecu_ser_dropdown(p, "MS1: cilindros", "1\n2\n3\n4\n5\n6\n8\n10\n12", csel, 3);
+        }
+    } else {
+        bool onboard = s_ecu_edit.tx_gpio == ECU_CAN_TX_DEFAULT && s_ecu_edit.rx_gpio == ECU_CAN_RX_DEFAULT;
+        add_dropdown(p, "Conexion", "Ficha CAN de la pantalla\nTransceptor externo (otros pines)", onboard ? 0 : 1,
+                     ecu_wiring_cb);
+        if (!onboard) {
+            ecu_pin_dropdown(p, "Pin TX (al transceptor)", s_ecu_edit.tx_gpio, 0);
+            ecu_pin_dropdown(p, "Pin RX (del transceptor)", s_ecu_edit.rx_gpio, 1);
+        }
     }
 
-    if (s_ecu_edit.mode == ECU_MODE_MEGASQUIRT) {
+    if (serial) {
+        label(p, "Hace falta un adaptador RS232 a TTL de 3,3 V (modulo MAX3232) entre el DB9 de la MegaSquirt y la\n"
+                 "pantalla: DB9 pin 2 -> R1IN, pin 3 <- T1OUT, pin 5 masa. Del lado TTL: TXD de la pantalla -> T1IN,\n"
+                 "RXD de la pantalla <- R1OUT, VCC a 3,3 V (no a 5 V) y GND.\n"
+                 "Es el mismo puerto que usa TunerStudio: con la pantalla conectada, TunerStudio no puede usarlo.\n"
+                 "La velocidad se detecta sola (MS1: 9600, MS2 / MS3: 115200). Si no llegan datos con el cable USB\n"
+                 "de la compu enchufado en la pantalla, desenchufarlo, o usar otros pines.\n"
+                 "MS1: el TPS no se muestra (la calibracion queda en TunerStudio); las temperaturas suponen los\n"
+                 "sensores GM de fabrica.",
+              &lv_font_montserrat_14, TEXT_DIM);
+    } else if (s_ecu_edit.mode == ECU_MODE_MEGASQUIRT) {
         label(p, "La pantalla ya trae el transceptor CAN: los cables CAN-H y CAN-L de la MegaSquirt van a su\n"
                  "ficha CAN (H y L). Si no llegan datos, poner el puente 120R de la pantalla (resistencia del bus).\n"
                  "En TunerStudio (firmware MS2/Extra 3.4 o mas nuevo), CAN-bus / Testmodes:\n"
